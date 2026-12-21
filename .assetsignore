@@ -1,0 +1,5 @@
+# Fichiers du dépôt qui ne doivent pas être publiés sur le site
+.*
+*.md
+wrangler.jsonc
+node_modules

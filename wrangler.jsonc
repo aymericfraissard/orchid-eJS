@@ -1,0 +1,15 @@
+{
+  // Mise en ligne sur Cloudflare : chaque envoi sur la branche main publie le site.
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "orchidetest",
+  "compatibility_date": "2026-12-17",
+  // La page est à la racine du dépôt ; .assetsignore liste ce qui ne doit pas être publié.
+  "assets": { "directory": "." },
+  "routes": [
+    { "pattern": "orchidetest.aymericfraissard.fr", "custom_domain": true }
+  ],
+  // Pas de seconde adresse publique, mais un aperçu pour les autres branches.
+  "workers_dev": false,
+  "preview_urls": true,
+  "previews": {}
+}
