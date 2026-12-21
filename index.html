@@ -22,7 +22,7 @@
   }
   #question[hidden] { display: none; }
   /* Le texte reste là pour la mise en page et les lecteurs d'écran ; ce sont les points qui l'écrivent. */
-  #question h1 { margin: 0; color: transparent; font: italic 400 min(15.5vw, 22vh, 104px)/1.2 Spectral, Georgia, serif; white-space: nowrap; }
+  #question h1 { margin: 0; color: transparent; font: italic 400 min(15.5vw, 17vh, 104px)/1.12 Spectral, Georgia, serif; text-align: center; white-space: pre; }
   #question div { display: flex; gap: 22px; }
   #question button {
     min-width: 116px; min-height: 54px; padding: 8px 26px 11px;
@@ -115,7 +115,7 @@ const CONFIG = {
   },
 
   question: {
-    text: "M'aimes-tu ?",  // posée avant l'éclosion ; '' = les fleurs s'ouvrent tout de suite
+    text: 'Es-tu amoureuse\nde moi ?',  // posée avant l'éclosion, \n = à la ligne ; '' = les fleurs s'ouvrent tout de suite
     yes: 'Oui',
     no: 'Non'            // ce bouton s'échappe dès qu'on l'approche
   },
@@ -1502,15 +1502,20 @@ if (typeof document !== 'undefined') (function main() {
     const page = document.createElement('canvas'), pen = page.getContext('2d', { willReadFrequently: true });
     page.width = Math.ceil((box.width + pad * 2) * K); page.height = Math.ceil((box.height + pad * 2) * K);
     pen.scale(K, K); pen.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-    const { fontBoundingBoxAscent: up, fontBoundingBoxDescent: down } = pen.measureText(word.textContent);
-    pen.fillText(word.textContent, pad, pad + (box.height + up - down) / 2);
+    const lines = word.textContent.split('\n'), tall = box.height / lines.length;
+    lines.forEach((line, i) => {
+      const { width, fontBoundingBoxAscent: up, fontBoundingBoxDescent: down } = pen.measureText(line);
+      pen.fillText(line, pad + (box.width - width) / 2, pad + tall * (i + 0.5) + (up - down) / 2);
+    });
     const ink = pen.getImageData(0, 0, page.width, page.height).data, wet = (x, y) => ink[(floor(y * K) * page.width + floor(x * K)) * 4 + 3] > 110;
     let area = 0;
     for (let i = 3; i < ink.length; i += 4) if (ink[i] > 110) area++;
     const step = clamp(sqrt(area / K / K / 7000), 0.55, 1.05), random = makeRandom(CONFIG.seed + 11), home = [];
     for (let y = 0; y < box.height + pad * 2 - step; y += step) for (let x = 0; x < box.width + pad * 2 - step; x += step) {
       const px = x + random() * step, py = y + random() * step;
-      if (wet(px, py)) home.push(px - pad - box.width / 2, py - pad - box.height / 2, clamp((px - pad) / box.width, 0, 1), random(), random(), random(), random());
+      if (!wet(px, py)) continue;
+      const rank = clamp(floor((py - pad) / tall), 0, lines.length - 1) * 0.5;      // la deuxième ligne s'écrit après la première
+      home.push(px - pad - box.width / 2, py - pad - box.height / 2, clamp(((px - pad) / box.width + rank) / (1 + (lines.length - 1) * 0.5), 0, 1), random(), random(), random(), random());
     }
     ask.home = new Float32Array(home);
     ask.center = [(box.left + box.width / 2) / innerWidth * 2 - 1, 1 - (box.top + box.height / 2) / innerHeight * 2];
