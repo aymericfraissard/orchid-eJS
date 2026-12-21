@@ -21,7 +21,7 @@
 </style>
 </head>
 <body>
-<canvas id="scene" role="img" aria-label="Orchidée Phalaenopsis violette et rose, dessinée en points lumineux. Glisser pour la faire tourner, Espace pour mettre en pause."></canvas>
+<canvas id="scene" role="img" aria-label="Une orchidée violette et des lys blancs, dessinés en points lumineux, éclosent au-dessus d'une eau noire. Glisser pour tourner autour, Espace pour mettre en pause."></canvas>
 <p id="fallback" hidden>Cette page a besoin de WebGL 2. Activez l'accélération matérielle du navigateur, puis rechargez.</p>
 
 <script>
@@ -37,6 +37,9 @@ const CONFIG = {
   buds: 2,               // boutons en bout de hampe (0 à 4)
   leaves: 3,             // feuilles à la base (0 à 5)
   flowerSize: 0.36,      // rayon d'une fleur (la plante mesure environ 2 unités de haut)
+
+  lilies: 5,             // lys ouverts, sur deux tiges de part et d'autre (0 à 6 ; 0 = orchidée seule)
+  lilySize: 0.42,        // rayon d'un lys
 
   density: 1,            // densité de points : 0.5 = léger, 1 = normal, 2 = très dense
   pointSize: 1,          // taille des points
@@ -63,7 +66,14 @@ const CONFIG = {
     column:  '#fff6fb',  // colonne
     stem:    '#86b45c',
     leaf:    '#1f7a5c',
-    leafEdge:'#8a5cc8'
+    leafEdge:'#8a5cc8',
+    lily:      '#efe0d2',  // lys, ivoire
+    lilyBlush: '#ff78b4',  // rose le long de la nervure centrale
+    lilyThroat:'#a8d84a',  // cœur vert tilleul
+    anther:    '#ff6a1c',  // anthères
+    lilyLeaf:  '#3f9a48',
+    water:     '#4a2cc0',
+    pollen:    '#ffc870'
   },
 
   motion: {
@@ -73,6 +83,18 @@ const CONFIG = {
     sway: 1,             // balancement de la hampe
     twinkle: 1,          // scintillement
     drift: 1             // légère rotation automatique
+  },
+
+  bloom: {
+    duration: 11,        // secondes, de la première feuille à la dernière fleur (0 = plante déjà fleurie)
+    drop: 1.6,           // secondes de chute de la goutte de lumière qui ouvre la scène
+    camera: 1            // travelling qui suit la goutte puis la pousse (0 = caméra fixe)
+  },
+
+  scene: {
+    water: 1,            // eau noire et reflet (0 = aucun)
+    pollen: 1,           // poussières de lumière en suspension et bouffées à l'ouverture des fleurs
+    glow: 1              // halo autour des lumières
   },
 
   maxPixelRatio: 2,      // plafond de résolution ; baisse tout seul si la machine peine
@@ -153,7 +175,7 @@ class Near {
 /* ═══════════════════════════════════════════════════════════════════════════
    STOCKAGE : un sommet = 52 octets
    position(3f) pivot(3f) traits(4f : phase, taille, souplesse, portée)
-   couleur(4ub) normale(4b) axe de respiration(4b)
+   couleur(4ub) normale(3b) retard(1b) axe de respiration(3b) organe(1b)
    ═══════════════════════════════════════════════════════════════════════════ */
 const STRIDE = 52;
 class Cloud {
@@ -164,7 +186,7 @@ class Cloud {
     this.buffer = next; this.capacity = capacity;
     this.f = new Float32Array(next); this.u = new Uint8Array(next); this.s = new Int8Array(next);
   }
-  add(p, pivot, phase, size, flex, reach, rgb, alpha, normal, axis) {
+  add(p, pivot, phase, size, flex, reach, rgb, alpha, normal, axis, lag, id) {
     if (this.n === this.capacity) this.alloc(this.capacity * 2);
     const i = this.n * 13, b = this.n * STRIDE, { f, u, s } = this;
     f[i] = p[0]; f[i + 1] = p[1]; f[i + 2] = p[2];
@@ -175,7 +197,7 @@ class Cloud {
       s[b + 44 + k] = clamp(normal[k], -1, 1) * 127;
       s[b + 48 + k] = clamp(axis[k], -1, 1) * 127;
     }
-    u[b + 43] = clamp(alpha, 0, 1) * 255;
+    u[b + 43] = clamp(alpha, 0, 1) * 255; s[b + 47] = lag * 127; s[b + 51] = id;
     return this.n++;
   }
   bytes() { return new Uint8Array(this.buffer, 0, this.n * STRIDE); }
@@ -196,14 +218,20 @@ function growPlant() {
   const grain = 0.00175 * clamp(D ** -0.3, 0.7, 1.5);        // moins de points = points un peu plus gros
 
   const stars = new Cloud(1 << 17), veil = new Cloud(1 << 14);
-  const links = [], strokes = [], tris = [];
+  const links = [], strokes = [], tris = [], organs = [];
 
-  // Un organe = un repère local + sa façon de bouger.
+  const stems = [], blossoms = [];
+
+  // Inscrit un organe au calendrier de l'éclosion.
+  // form : courbure de ses tissus tant qu'il est fermé, puis minceur, allongement et relief du bouton.
+  const register = (kind, stem, reach = 0, form = [0, 1, 1.3, 0.3]) => organs.push({ kind, stem, reach, form }) - 1;
+
+  // Un organe = un repère local + sa façon de bouger. « lag » : retard à l'ouverture (0 à 1).
   function organ({ origin = [0, 0, 0], right = [1, 0, 0], up = [0, 1, 0], front = [0, 0, 1],
-                   scale = 1, mass = 1, pivot = null, axis = [0, 0, 0], reach = 0 }) {
+                   scale = 1, mass = 1, pivot = null, axis = [0, 0, 0], reach = 0, id = 0, lag = 0 }) {
     const turn = v => [0, 1, 2].map(k => right[k] * v[0] + up[k] * v[1] + front[k] * v[2]);
     return {
-      turn, scale, mass, reach, axis,
+      turn, scale, mass, reach, axis, id, lag,
       place: p => add3(origin, mul3(turn(p), scale)),
       pivotOf: pivot ? () => pivot : w => w
     };
@@ -211,11 +239,11 @@ function growPlant() {
 
   function star(org, p, n, rgb, alpha, size, flex, reach = org.reach) {
     const w = org.place(p);
-    return stars.add(w, org.pivotOf(w), rand(), size * grain, flex, reach, rgb, alpha, org.turn(n), org.axis);
+    return stars.add(w, org.pivotOf(w), rand(), size * grain, flex, reach, rgb, alpha, org.turn(n), org.axis, org.lag, org.id);
   }
   function veilPoint(org, p, n, flex, reach = org.reach) {
     const w = org.place(p);
-    return veil.add(w, org.pivotOf(w), 0, 0, flex, reach, [0, 0, 0], 0, org.turn(n), org.axis);
+    return veil.add(w, org.pivotOf(w), 0, 0, flex, reach, [0, 0, 0], 0, org.turn(n), org.axis, org.lag, org.id);
   }
 
   // Relie chaque étoile à ses plus proches voisines.
@@ -495,9 +523,10 @@ function growPlant() {
     [0.03, -0.90, 0.00], [0.07, -0.50, 0.00], [0.04, -0.10, -0.02], [-0.02, 0.30, -0.04],
     [0.00, 0.68, -0.03], [0.12, 0.96, 0.00], [0.34, 1.08, 0.05], [0.54, 0.99, 0.09]
   ];
-  const stemAt = t => spline(stemPoints, t);
-  const stemDir = t => unit3(sub3(stemAt(min(1, t + 0.01)), stemAt(max(0, t - 0.01))));
-  const still = organ({});
+  const stemAt = (t, stem = 0) => spline(stems[stem], t);
+  const stemDir = (t, stem = 0) => unit3(sub3(stemAt(min(1, t + 0.01), stem), stemAt(max(0, t - 0.01), stem)));
+  stems.push(stemPoints);
+  const still = organ({ id: register('stem', 0) });
   const bracts = [0.16, 0.30];
   tube(still, {
     path: stemAt,
@@ -508,18 +537,18 @@ function growPlant() {
   });
 
   // Pédicelle : du point d'attache jusqu'au dos de la fleur.
-  function pedicel(t, end, back, r0, r1) {
-    const a = stemAt(t), d = stemDir(t), len = hypot(...sub3(end, a));
+  function pedicel(id, t, end, back, r0, r1, tone) {
+    const { stem } = organs[id], a = stemAt(t, stem), d = stemDir(t, stem), len = hypot(...sub3(end, a));
     const b = add3(a, add3(mul3(d, len * 0.3), mul3(unit3(sub3(end, a)), len * 0.15)));
     const c = add3(end, mul3(back, len * 0.4));
     const path = s => [0, 1, 2].map(k => {
       const q = 1 - s;
       return q * q * q * a[k] + 3 * q * q * s * b[k] + 3 * q * s * s * c[k] + s * s * s * end[k];
     });
-    tube(organ({ reach: t }), {
+    tube(organ({ reach: t, id }), {
       path, side: [0.13, 0.31, 0.94], radius: u => lerp(r0, r1, u),
       nodes: 120 * len, dust: 2800 * len, size: 1.1, strands: [0.1, 0.43, 0.76], strandSteps: 34, veil: [18, 7],
-      color: u => mix3(mix3(COLOR.stem, COLOR.violet, 0.35), COLOR.pink, 0.15 + u * 0.6)
+      color: tone || (u => mix3(mix3(COLOR.stem, COLOR.violet, 0.35), COLOR.pink, 0.15 + u * 0.6))
     });
   }
 
@@ -544,15 +573,16 @@ function growPlant() {
     return mix3(c, COLOR.vein, v);
   };
 
-  function flower({ at: center, yaw, pitch, roll, size, reach }) {
+  function flower({ at: center, yaw, pitch, roll, size, reach, id }) {
     const front = [sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)];
     const r0 = unit3(cross3([0, 1, 0], front)), u0 = cross3(front, r0);
     const right = add3(mul3(r0, cos(roll)), mul3(u0, sin(roll))), up = cross3(front, right);
-    const org = organ({ origin: center, right, up, front, scale: size, mass: (size / 0.44) ** 2, pivot: center, axis: front, reach });
+    const org = organ({ origin: center, right, up, front, scale: size, mass: (size / 0.44) ** 2, pivot: center, axis: front, reach, id });
+    const later = lag => ({ ...org, lag });                 // les sépales cèdent d'abord, puis les pétales, puis le labelle
     const jig = (shape, k = 0.018) => shape.map(([x, y]) => [x + around(k) * smooth(0.05, 0.2, y), y + around(k) * smooth(0.05, 0.2, y)]);
 
     // Un tépale posé à plat dans la direction « angle », puis galbé.
-    const tepal = (shape, angle, flip, len, form, rest) => {
+    const tepal = (lag, shape, angle, flip, len, form, rest) => {
       const s = sin(angle), c = cos(angle), p1 = rand() * TAU, p2 = rand() * TAU, skew = around(0.03);
       const map = (x, y, e) => {
         const X = x * flip * len, Y = y * len, a = Math.atan2(x, y - 0.45);
@@ -561,20 +591,20 @@ function growPlant() {
           - 0.03 * exp(-((x / 0.05) ** 2)) * smooth(0.05, 0.25, y) * (1 - 0.6 * y) + ruffle;
         return [s * Y + c * X, c * Y - s * X, z];
       };
-      sheet(org, { outline: jig(shape), map, ...rest, color: (x, y, e, v) => tint(x, y, e, v, angle),
+      sheet(later(lag), { outline: jig(shape), map, ...rest, color: (x, y, e, v) => tint(x, y, e, v, angle),
         veinColor: (x, y, e) => COLOR.vein });
     };
 
     const sepalForm = { z: -0.085, rise: 0.08, fall: 0.24, arch: 0.55, ruffle: 0.012 };
     const sepalRest = { nodes: 190, dust: 4300, veins: { count: 5, spread: 0.5, claw: 0.035, recurve: 0.75, width: 0.021 } };
-    tepal(SHAPES.dorsal, around(0.05), 1, 0.96, sepalForm, sepalRest);
-    tepal(SHAPES.lateral, 2.48 + around(0.05), 1, 0.94, sepalForm, sepalRest);
-    tepal(SHAPES.lateral, -2.48 + around(0.05), -1, 0.94, sepalForm, sepalRest);
+    tepal(0.10, SHAPES.dorsal, around(0.05), 1, 0.96, sepalForm, sepalRest);
+    tepal(0.00, SHAPES.lateral, 2.48 + around(0.05), 1, 0.94, sepalForm, sepalRest);
+    tepal(0.05, SHAPES.lateral, -2.48 + around(0.05), -1, 0.94, sepalForm, sepalRest);
 
     const petalForm = { z: 0.0, rise: 0.30, fall: 0.36, arch: 0.30, ruffle: 0.024 };
     const petalRest = { nodes: 400, dust: 9800, veins: { count: 8, spread: 1.08, claw: 0.04, recurve: 0.5, width: 0.022 } };
-    tepal(SHAPES.petal, 1.40 + around(0.05), -1, 1.04, petalForm, petalRest);
-    tepal(SHAPES.petal, -1.40 + around(0.05), 1, 1.04, petalForm, petalRest);
+    tepal(0.42, SHAPES.petal, 1.40 + around(0.05), -1, 1.04, petalForm, petalRest);
+    tepal(0.55, SHAPES.petal, -1.40 + around(0.05), 1, 1.04, petalForm, petalRest);
 
     // Labelle : lobe médian, en ancre, qui avance puis retombe.
     const spine = t => {
@@ -586,7 +616,7 @@ function growPlant() {
       const k = 0.035 * exp(-((x / 0.03) ** 2)) * smooth(0.1, 0.3, y) - 1.3 * x * x;
       return [x, c[1] + d[2] * k, c[2] - d[1] * k];
     };
-    sheet(org, {
+    sheet(later(0.9), {
       outline: jig(SHAPES.lip, 0.006), map: lipMap, face: [0, 0.4, 1], grid: 36, nodes: 110, dust: 1300, rimStep: 0.011, flex: 0.5,
       veins: { count: 5, spread: 0.62, claw: 0.03, recurve: 0.9, width: 0.008 },
       veinColor: () => mul3(COLOR.lip, 0.45),
@@ -599,7 +629,7 @@ function growPlant() {
     });
     for (const side of [-1, 1]) {
       const curl = [[0.012, -0.49, 0.49], [0.045, -0.575, 0.50], [0.105, -0.615, 0.47], [0.16, -0.57, 0.43], [0.145, -0.495, 0.41], [0.10, -0.505, 0.42], [0.105, -0.545, 0.43]];
-      strand(org, s => { const [x, y, z] = spline(curl, s); return [side * x, y, z]; }, 46, COLOR.lipEdge, 2.6);
+      strand(later(0.9), s => { const [x, y, z] = spline(curl, s); return [side * x, y, z]; }, 46, COLOR.lipEdge, 2.6);
     }
 
     // Lobes latéraux, dressés de part et d'autre de la colonne.
@@ -608,7 +638,7 @@ function growPlant() {
       const w0 = [side * 0.55, -0.70, 0.18], w = unit3(sub3(w0, mul3(d, dot3(w0, d))));
       let n = cross3(d, w); if (n[2] < 0) n = mul3(n, -1);
       const root = [side * 0.035, -0.075, 0.10];
-      sheet(org, {
+      sheet(later(0.9), {
         outline: jig(SHAPES.lobe, 0.005), face: n, grid: 28, nodes: 45, dust: 620, rimStep: 0.011, flex: 0.4,
         map: (x, y) => add3(root, add3(add3(mul3(d, y), mul3(w, x)), mul3(n, 2.2 * x * x + 0.9 * y * y))),
         veins: { count: 4, spread: 0.45, claw: 0.025, recurve: 0.8, width: 0.007 },
@@ -618,7 +648,7 @@ function growPlant() {
     }
 
     // Callosité jaune au fond de la gorge.
-    solid(org, {
+    solid(later(0.9), {
       core: u => [0, -0.055, 0.20],
       f: (u, v) => { const a = u * PI, b = v * TAU; return [0.06 * sin(a) * cos(b), -0.055 + 0.038 * cos(a), 0.20 + 0.055 * sin(a) * sin(b)]; },
       nodes: 26, dust: 460, veil: [10, 10],
@@ -626,7 +656,7 @@ function growPlant() {
     });
 
     // Colonne blanche, coiffée de l'anthère.
-    tube(org, {
+    tube(later(0.9), {
       side: [1, 0, 0],
       path: u => spline([[0, 0.01, 0.02], [0, 0.10, 0.09], [0, 0.10, 0.19], [0, 0.02, 0.25]], u),
       radius: u => (0.042 + 0.013 * smooth(0.45, 0.8, u)) * sqrt(max(0, 1 - smooth(0.78, 1, u) ** 2)) + 0.0005,
@@ -656,8 +686,10 @@ function growPlant() {
       const d = hypot(...sub3(stemAt(q), add3(center, [0, -0.05, 0])));
       if (d < best) { best = d; t = q; }
     }
-    flower({ at: center, yaw: yaw + around(0.05), pitch: pitch + around(0.04), roll: roll + around(0.05), size: CONFIG.flowerSize * k, reach: t });
-    pedicel(t, add3(center, [-0.03 * sin(yaw), 0, -0.02 * cos(yaw)]), [-sin(yaw), -0.1, -cos(yaw)], 0.0085, 0.011);
+    const size = CONFIG.flowerSize * k, id = register('flower', 0, t, [1.1 * PI / size, 1, 1.3, 0.3]);
+    blossoms.push({ id, at: center, front: [sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)] });
+    flower({ at: center, yaw: yaw + around(0.05), pitch: pitch + around(0.04), roll: roll + around(0.05), size, reach: t, id });
+    pedicel(id, t, add3(center, [-0.03 * sin(yaw), 0, -0.02 * cos(yaw)]), [-sin(yaw), -0.1, -cos(yaw)], 0.0085, 0.011);
   }
 
   /* ── Boutons ── */
@@ -667,8 +699,9 @@ function growPlant() {
     const a = stemAt(t), d = stemDir(t), last = i === buds - 1, side = i % 2 ? -1 : 1;
     const dir = last ? unit3(add3(d, [0.05, -0.2, 0.25])) : unit3([d[1] * -0.35 * side + 0.25, -0.75, 0.55]);
     const root = last ? a : add3(a, add3(mul3(dir, 0.05), [0.015, -0.02, 0.03]));
-    if (!last) pedicel(t, root, mul3(dir, -1), 0.007, 0.009);
-    const org = organ({ reach: t, pivot: root, axis: mul3(dir, 0.6) });
+    const id = register('bud', 0, t);
+    if (!last) pedicel(id, t, root, mul3(dir, -1), 0.007, 0.009);
+    const org = organ({ reach: t, pivot: root, axis: mul3(dir, 0.6), id });
     const spin = rand();
     tube(org, {
       side: [0.3, 0.2, 0.93], path: u => add3(root, mul3(dir, u * L)),
@@ -687,8 +720,8 @@ function growPlant() {
   const LEAVES = [
     { path: [[0.00, -0.90, 0.00], [-0.22, -0.66, 0.05], [-0.58, -0.56, 0.14], [-0.96, -0.74, 0.24]], width: 0.175, roll: 0.95 },
     { path: [[0.03, -0.90, 0.00], [0.27, -0.63, 0.02], [0.66, -0.49, 0.08], [1.04, -0.64, 0.16]], width: 0.165, roll: 0.9 },
-    { path: [[0.02, -0.91, 0.03], [0.13, -0.76, 0.18], [0.34, -0.75, 0.42], [0.57, -0.91, 0.60]], width: 0.15, roll: 0.35 },
-    { path: [[0.00, -0.90, 0.02], [-0.11, -0.77, 0.20], [-0.30, -0.78, 0.44], [-0.48, -0.94, 0.62]], width: 0.13, roll: 0.3 },
+    { path: [[0.02, -0.91, 0.03], [0.13, -0.76, 0.18], [0.34, -0.73, 0.42], [0.57, -0.84, 0.60]], width: 0.15, roll: 0.35 },
+    { path: [[0.00, -0.90, 0.02], [-0.11, -0.77, 0.20], [-0.30, -0.75, 0.44], [-0.48, -0.86, 0.62]], width: 0.13, roll: 0.3 },
     { path: [[0.00, -0.90, -0.02], [0.10, -0.62, -0.16], [0.32, -0.36, -0.30], [0.60, -0.30, -0.44]], width: 0.13, roll: 0.8 }
   ];
   for (const leaf of LEAVES.slice(0, clamp(floor(CONFIG.leaves), 0, 5))) {
@@ -700,7 +733,7 @@ function growPlant() {
       return [cross3(t, n), n];
     };
     const half = u => leaf.width * (0.28 + 0.72 * smooth(0, 0.42, u)) * sqrt(max(0, 1 - smooth(0.55, 1.0, u) ** 2.2)) + 0.001;
-    const org = organ({ pivot: root, axis: [0, 0.12, 0] });
+    const org = organ({ pivot: root, axis: [0, 0.12, 0], id: register('leaf', 0, 0, [2, 1, 1.3, 0.3]) });
     const shade = (u, v) => {
       const a = v * TAU, x = cos(a), top = sin(a) > 0;
       const rib = exp(-((x / 0.08) ** 2)), lines = 0.5 + 0.5 * cos(x * 34);
@@ -722,10 +755,146 @@ function growPlant() {
     });
   }
 
+  /* ── Lys : deux tiges feuillées derrière l'orchidée ── */
+  // Profil d'un tépale, du fond de l'entonnoir à la pointe recourbée : distance à l'axe, avancée.
+  const TRUMPET = [[0.03, -0.46], [0.085, -0.24], [0.24, -0.02], [0.52, 0.10], [0.80, 0.03], [0.99, -0.17]];
+  const BLADES = {
+    outer: symmetric([[0.040, 0], [0.070, 0.14], [0.130, 0.32], [0.165, 0.52], [0.125, 0.75], [0.050, 0.92], [0.010, 0.99]]),
+    inner: symmetric([[0.045, 0], [0.090, 0.14], [0.185, 0.32], [0.245, 0.51], [0.200, 0.72], [0.085, 0.91], [0.012, 0.995]]),
+    leaf: symmetric([[0.026, 0], [0.080, 0.18], [0.108, 0.42], [0.076, 0.72], [0.012, 0.99]])
+  };
+  const frond = u => mix3(COLOR.lilyLeaf, COLOR.stem, 0.35 + 0.4 * u);
+
+  function lily({ at: center, yaw, pitch, roll, size, reach, id }) {
+    const front = [sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)];
+    const r0 = unit3(cross3([0, 1, 0], front)), u0 = cross3(front, r0);
+    const right = add3(mul3(r0, cos(roll)), mul3(u0, sin(roll))), up = cross3(front, right);
+    const org = organ({ origin: center, right, up, front, scale: size, mass: (size / 0.42) ** 2, pivot: center, axis: mul3(front, 0.8), reach, id });
+    const later = lag => ({ ...org, lag });
+
+    for (let i = 0; i < 6; i++) {
+      const inner = i % 2 === 0, angle = i * PI / 3 + around(0.05), s = sin(angle), c = cos(angle);
+      const p1 = rand() * TAU, len = 1 + around(0.03), bend = around(0.05), shape = inner ? BLADES.inner : BLADES.outer;
+      sheet(later((inner ? 0.35 : 0) + rand() * 0.2), {
+        outline: shape.map(([x, y]) => [x + around(0.008) * smooth(0.05, 0.2, y), y]),
+        nodes: inner ? 150 : 105, dust: inner ? 4200 : 2900, rimStep: 0.011, flex: 0.8,
+        veins: { count: 5, spread: 0.42, claw: 0.03, recurve: 1.15, width: 0.010 },
+        map: (x, y, e) => {
+          const [R, Z] = spline(TRUMPET, y), [R1, Z1] = spline(TRUMPET, y - 0.02), [R2, Z2] = spline(TRUMPET, y + 0.02);
+          const l = hypot(R2 - R1, Z2 - Z1) || 1, tr = (R2 - R1) / l, tz = (Z2 - Z1) / l;
+          const lift = -1.1 * x * x - 0.022 * exp(-((x / 0.025) ** 2)) * smooth(0.1, 0.3, y) * (1 - 0.7 * y) - (inner ? 0 : 0.035)
+            + smooth(0.10, 0, e) * smooth(0.25, 0.6, y) * 0.022 * sin(y * 17 + p1 + (x > 0 ? 1.7 : 0)) + bend * y * y;
+          const far = (R - tz * lift) * len, z = Z + tr * lift;
+          return [s * far + c * x, c * far - s * x, z];
+        },
+        veinColor: (x, y) => mix3(mul3(COLOR.lily, 0.55), mul3(COLOR.lilyBlush, 0.8), 0.35 + 0.5 * exp(-((x / 0.05) ** 2))),
+        color: (x, y, e, v) => {
+          const n = noise2(x * 9 + i * 5, y * 7) - 0.5;
+          let c = mix3(COLOR.lilyThroat, COLOR.lily, smooth(0.14, 0.40, y + n * 0.12));
+          c = mix3(c, COLOR.lilyBlush, 0.8 * exp(-((x / (0.035 + 0.03 * y)) ** 2)) * smooth(0.12, 0.34, y) * (1 - smooth(0.60, 0.98, y)));
+          c = mix3(c, COLOR.lip, 0.9 * smooth(0.70, 0.76, noise2(x * 62 + i * 9, y * 44)) * smooth(0.16, 0.26, y) * (1 - smooth(0.42, 0.60, y)));
+          return mul3(mix3(c, COLOR.lilyBlush, v * 0.3), 0.66 + 0.24 * smooth(0.10, 0, e));
+        }
+      });
+    }
+
+    // Six étamines arquées, coiffées d'anthères orange, autour du pistil.
+    for (let i = 0; i < 6; i++) {
+      const a = i * PI / 3 + PI / 6 + around(0.12), s = sin(a), c = cos(a), far = 0.30 + around(0.03), tip = 0.42 + around(0.04);
+      const path = u => { const k = u * u * (1.6 - 0.6 * u); return [s * (0.03 + far * k), c * (0.03 + far * k) + 0.02 * u, -0.34 + (tip + 0.34) * (u * 1.12 - 0.12 * u * u)]; };
+      for (const shift of [-0.004, 0.004]) strand(later(0.6), u => add3(path(u), [c * shift, -s * shift, 0]), 40, mix3(COLOR.lilyThroat, COLOR.lily, 0.6), 2.4);
+      const head = path(1), way = unit3([c, -s, 0.25]), out = unit3([s, c, 0.5]), third = unit3(cross3(way, out));
+      solid(later(0.6), {
+        rows: 10, core: u => add3(head, mul3(way, (u - 0.5) * 0.15)),
+        f: (u, v) => {
+          const h = 0.020 * sin(PI * u) ** 0.6 + 0.0005, b = v * TAU;
+          return add3(add3(head, mul3(way, (u - 0.5) * 0.15)), add3(mul3(out, h * cos(b)), mul3(third, h * sin(b))));
+        },
+        nodes: 9, dust: 190, veil: [6, 6], size: 0.95, color: (u, v) => mix3(COLOR.anther, COLOR.throat, 0.35 * noise2(u * 9, v * 9))
+      });
+    }
+    tube(later(0.6), {
+      side: [1, 0, 0], rows: 26, path: u => [0, -0.05 * u * u, -0.34 + 0.90 * u],
+      radius: u => 0.013 + 0.020 * smooth(0.90, 0.97, u) * sqrt(max(0, 1 - smooth(0.95, 1, u) ** 2)),
+      nodes: 16, dust: 420, veil: [12, 6],
+      color: u => mix3(mix3(COLOR.lilyThroat, COLOR.lily, 0.45), COLOR.lip, 0.75 * smooth(0.90, 0.95, u))
+    });
+  }
+
+  const LILY_STEMS = [
+    [[-1.02, -0.97, -0.42], [-1.06, -0.62, -0.43], [-1.12, -0.30, -0.42], [-1.19, 0.02, -0.40], [-1.25, 0.34, -0.38], [-1.29, 0.62, -0.36], [-1.31, 0.86, -0.34], [-1.29, 1.05, -0.31]],
+    [[1.02, -0.97, -0.50], [1.08, -0.64, -0.50], [1.16, -0.32, -0.49], [1.25, -0.02, -0.47], [1.32, 0.26, -0.45], [1.37, 0.48, -0.43], [1.41, 0.67, -0.41], [1.45, 0.84, -0.38]]
+  ];
+  // Tige, position, lacet, tangage, roulis, taille ; du lys le plus en vue au plus discret.
+  const LILIES = [
+    [1, [-1.24, 0.94, 0.02], 0.22, 0.20, 0.20, 1.00],
+    [2, [1.34, 0.56, 0.00], -0.20, 0.10, -0.15, 1.00],
+    [1, [-1.60, 0.36, -0.06], -0.50, -0.02, 0.45, 0.96],
+    [2, [1.72, 0.02, -0.10], 0.55, -0.06, 0.10, 0.94],
+    [1, [-1.06, -0.02, -0.14], 0.30, -0.12, -0.30, 0.90],
+    [2, [1.12, -0.14, -0.26], -0.35, -0.10, 0.35, 0.86]
+  ];
+  const lilies = clamp(floor(CONFIG.lilies), 0, 6);
+  for (const points of lilies ? LILY_STEMS : []) {
+    const stem = stems.push(points) - 1, side = stem === 1 ? -1 : 1;
+    tube(organ({ id: register('lilyStem', stem) }), {
+      path: u => stemAt(u, stem), radius: u => lerp(0.018, 0.010, u),
+      nodes: 260, dust: 3400, size: 1.1, rows: 90, strands: [0.05, 0.3, 0.55, 0.8], strandSteps: 90, veil: [70, 7],
+      reachAt: u => u, color: (u, v) => mix3(frond(u), COLOR.stem, 0.2 + 0.2 * cos(v * TAU))
+    });
+
+    // Feuilles étroites, en spirale le long de la tige.
+    for (let i = 0; i < 11; i++) {
+      const t = 0.10 + i * 0.066, a = i * 2.4 + stem, size = lerp(0.40, 0.22, i / 10) * (1 + around(0.1));
+      const out = [cos(a), 0, sin(a)], along = unit3(add3(out, [0, 0.75, 0])), across = unit3(cross3(along, [0, 1, 0]));
+      let face = cross3(across, along); if (face[1] < 0) face = mul3(face, -1);
+      const root = stemAt(t, stem);
+      const org = organ({ origin: root, right: across, up: along, front: face, scale: size, pivot: root, axis: [0, 0.12, 0], reach: t,
+        id: register('blade', stem, t, [1.9 / size, 1, 1.3, 0.3]) });
+      sheet(org, {
+        outline: BLADES.leaf, grid: 26, nodes: 34, dust: 560, rimStep: 0.03, flex: 0.6,
+        veins: { count: 3, spread: 0.2, claw: 0.012, recurve: 1.1, width: 0.006 }, veinColor: () => mul3(COLOR.lilyLeaf, 0.6),
+        map: (x, y) => [x, y, 1.6 * abs(x) ** 1.4 - 0.42 * y * y + 0.10 * y],
+        color: (x, y, e) => mix3(mul3(COLOR.lilyLeaf, 0.75), COLOR.stem, smooth(0.022, 0, e) * 0.8 + 0.2 * y)
+      });
+    }
+
+    // Boutons effilés en bout de tige.
+    for (let i = 0; i < 2; i++) {
+      const t = i ? 1 : 0.94, a = stemAt(t, stem), L = i ? 0.24 : 0.30, dir = unit3(i ? [side * 0.75, 0.75, 0.2] : [-side * 0.25, 0.95, -0.2]);
+      const root = add3(a, mul3(dir, 0.10)), id = register('lilyBud', stem, t);
+      pedicel(id, t, root, mul3(dir, -1), 0.006, 0.007, frond);
+      tube(organ({ reach: t, pivot: root, axis: mul3(dir, 0.5), id }), {
+        side: [0.3, 0.2, 0.93], path: u => add3(root, add3(mul3(dir, u * L), [side * 0.05 * u * u, -0.03 * u * u, 0])),
+        radius: (u, v) => L * 0.17 * sin(PI * u ** 0.72) ** 0.75 * (1 - 0.12 * exp(-((sin(v * PI * 3) / 0.25) ** 2))) + 0.001,
+        nodes: 60, dust: 1300, veil: [16, 12], strands: [0, 1 / 3, 2 / 3], strandSteps: 30, strandColor: () => mul3(COLOR.lilyThroat, 0.6),
+        color: (u, v) => mix3(mix3(COLOR.lilyLeaf, COLOR.lilyThroat, smooth(0, 0.35, u)), mul3(COLOR.lily, 0.85), smooth(0.25, 0.85, u + 0.1 * cos(v * TAU * 3)))
+      });
+    }
+  }
+  for (const [stem, spot, yaw, pitch, roll, k] of LILIES.slice(0, lilies)) {
+    const size = CONFIG.lilySize * k, front = [sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)], neck = sub3(spot, mul3(front, 0.46 * size));
+    let t = 0.4, best = 9;
+    for (let q = 0.4; q < 0.97; q += 0.01) {
+      const d = hypot(...sub3(stemAt(q, stem), add3(neck, [0, -0.10, 0])));
+      if (d < best) { best = d; t = q; }
+    }
+    const id = register('lily', stem, t, [1.02 * PI / size, 0.5, 1.9, 1]);
+    blossoms.push({ id, at: spot, front });
+    lily({ at: spot, yaw, pitch, roll, size, reach: t, id });
+    pedicel(id, t, neck, mul3(front, -1), 0.008, 0.012, frond);
+  }
+
   return {
-    stars, veil,
+    stars: stars.bytes().slice(), veil: veil.bytes().slice(), organs, stems, blossoms,
     links: new Uint32Array(links), strokes: new Uint32Array(strokes), tris: new Uint32Array(tris)
   };
+}
+
+// La plante pousse dans un fil à part : la page s'anime dès la première image, sans attendre le calcul.
+if (typeof document === 'undefined') {
+  const plant = growPlant();
+  postMessage(plant, [plant.stars, plant.veil, plant.links, plant.strokes, plant.tris].map(a => a.buffer));
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -737,40 +906,97 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aPivot;
 layout(location = 2) in vec4 aTrait;   // phase, taille, souplesse, portée sur la hampe
 layout(location = 3) in vec4 aColor;
-layout(location = 4) in vec3 aNormal;
-layout(location = 5) in vec3 aAxis;
+layout(location = 4) in vec4 aNormal;  // w : retard à l'ouverture
+layout(location = 5) in vec4 aAxis;    // w : numéro d'organe
 
 uniform mat4 uView, uProj;
 uniform float uTime, uBreath, uWave, uSway, uTwinkle;
 uniform float uPixels, uMinSize, uDistance, uGain, uBias;
+uniform float uSweep, uWater;          // hauteur de la vague de lumière finale, niveau de l'eau
+uniform bool uMirror;                  // vrai pour dessiner le reflet
+uniform vec3 uShift[STEMS * 2];        // par tige : déplacement du pied et du sommet, selon la forme de l'écran
+uniform vec3 uLife[ORGANS];            // par organe : croissance, ouverture, tige d'attache
+
+uniform bool uGrowing;                 // faux une fois la plante épanouie : tout ce qui suit est alors sauté
+uniform float uRise[STEMS];            // part de chaque tige déjà sortie
+uniform vec3 uStem[STEMS * 8], uYoung;
+uniform vec4 uForm[ORGANS];            // par organe : courbure fermé, puis minceur, allongement et relief du bouton
 out vec4 vColor;
 
-vec3 alive() {
-  float ph = dot(aPivot, vec3(2.3, 1.7, 1.1));
-  vec3 p = aPos - aPivot;
+vec3 stemAt(int stem, float t) {       // la même Catmull-Rom que spline()
+  float x = clamp(t, 0.0, 1.0) * 7.0, i = min(floor(x), 6.0), f = x - i;
+  int k = int(i), o = stem * 8;
+  vec3 a = uStem[o + max(k - 1, 0)], b = uStem[o + k], c = uStem[o + k + 1], d = uStem[o + min(k + 2, 7)];
+  return 0.5 * (2.0 * b + (c - a) * f + (2.0 * a - 5.0 * b + 4.0 * c - d) * f * f + (3.0 * b - a - 3.0 * c + d) * f * f * f);
+}
+
+// Éclosion : remonte le temps de la forme épanouie vers le bouton.
+// Renvoie la place qui reste à chaque point (1 = à plat, 0 = tous réunis à la pointe).
+float unbloom(int stem, vec3 life, vec4 form, inout vec3 pivot, inout vec3 p, inout vec3 n) {
+  float len = length(aAxis.xyz), room = 1.0;
+  if (form.x > 0.0 && len > 0.0) {
+    // La corolle plate s'enroule sur une sphère, sans étirer les tissus du centre vers la pointe.
+    float open = smoothstep(aNormal.w * 0.4, 0.6 + aNormal.w * 0.4, life.y), shut = 1.0 - open;
+    vec3 f = aAxis.xyz / len;
+    float h = dot(p, f) * mix(form.w, 1.0, open);
+    vec3 q = p - f * dot(p, f);
+    float r = length(q), k = form.x * shut, s = sin(k * r), c = cos(k * r);
+    vec3 e = r > 1e-5 ? q / r : vec3(0.0);
+    float R = k > 1e-3 ? s / k : r, H = k > 1e-3 ? (1.0 - c) / k : 0.0;
+    p = e * (R - s * h) * mix(1.0, form.y, shut) + f * (H * mix(1.0, form.z, shut) + c * h);
+    float ne = dot(n, e), nf = dot(n, f);
+    n += e * (ne * (c - 1.0) - nf * s) + f * (nf * (c - 1.0) + ne * s);
+    room = r > 1e-3 ? min(abs(R) / r, 1.0) : 1.0;
+  }
+  p *= life.x;
+  // Tout reste accroché à la hampe, qui monte en emportant ses boutons.
+  pivot = stemAt(stem, aTrait.w * uRise[stem]) + (aPivot - stemAt(stem, aTrait.w)) * life.x;
+  return room;
+}
+
+vec3 alive(vec3 life, vec4 form, inout vec3 n, out float room) {
+  float ph = dot(aPivot, vec3(2.3, 1.7, 1.1)), reach = aTrait.w;
+  vec3 p = aPos - aPivot, pivot = aPivot;
+  room = 1.0;
+  int stem = int(life.z + 0.5);
+  if (uGrowing) { room = unbloom(stem, life, form, pivot, p, n); reach *= uRise[stem]; }
+  pivot += mix(uShift[stem * 2], uShift[stem * 2 + 1], reach);
 
   // Respiration : la corolle s'ouvre et se referme autour de son axe.
   float b = sin(uTime * 0.85 + ph) + 0.25 * sin(uTime * 1.7 + ph * 2.0);
-  p += (aAxis * dot(p, p) * 0.16 + p * 0.012 * length(aAxis)) * b * uBreath;
+  p += (aAxis.xyz * dot(p, p) * 0.16 + p * 0.012 * length(aAxis.xyz)) * b * uBreath;
 
   // Ondulation : une vague lente, plus ample vers les bords.
   float w = sin(dot(aPos, vec3(7.0, 5.0, 6.0)) + uTime * 1.2 + ph)
           + 0.5 * sin(dot(aPos, vec3(-11.0, 9.0, 4.0)) - uTime * 1.65);
-  p += aNormal * w * aTrait.z * 0.0048 * uWave;
+  p += n * w * aTrait.z * 0.0048 * life.x * uWave;
 
   // Hochement de chaque fleur, puis balancement de la hampe.
-  vec3 nod = vec3(sin(uTime * 0.52 + ph), cos(uTime * 0.43 + ph * 1.3), 0.6 * sin(uTime * 0.37 + ph)) * 0.035 * length(aAxis);
+  vec3 nod = vec3(sin(uTime * 0.52 + ph), cos(uTime * 0.43 + ph * 1.3), 0.6 * sin(uTime * 0.37 + ph)) * 0.035 * length(aAxis.xyz);
   p += cross(nod, p) * uSway;
-  vec3 sway = vec3(sin(uTime * 0.46), 0.35 * sin(uTime * 0.61 + 1.0), 0.7 * cos(uTime * 0.39)) * 0.022;
-  return aPivot + p + sway * aTrait.w * aTrait.w * uSway;
+  float beat = uTime + life.z * 2.1;
+  vec3 sway = vec3(sin(beat * 0.46), 0.35 * sin(beat * 0.61 + 1.0), 0.7 * cos(beat * 0.39)) * 0.022;
+  return pivot + p + sway * reach * reach * uSway;
 }
 
 void main() {
-  vec4 eye = uView * vec4(alive(), 1.0);
-  eye.z -= uBias;
+  int id = int(aAxis.w * 127.0 + 0.5);
+  vec3 life = uLife[id], n = aNormal.xyz;
+  vec4 form = uGrowing ? uForm[id] : vec4(0.0);
+  float room, deep = 0.0;
+  vec3 world = alive(life, form, n, room);
+  if (uMirror) {                       // sous l'eau : image renversée, brisée par les rides
+    deep = world.y - uWater;
+    world.y = uWater - deep;
+    world.x += sin(deep * 34.0 - uTime * 1.9 + world.x * 5.0) * (0.004 + 0.022 * deep);
+    n.y = -n.y;
+  }
+  vec4 eye = uView * vec4(world, 1.0);
+  eye.z -= uBias * life.x;
   gl_Position = uProj * eye;
 
-  vec3 n = normalize(mat3(uView) * aNormal), toEye = normalize(-eye.xyz);
+  n = normalize(mat3(uView) * n);
+  vec3 toEye = normalize(-eye.xyz);
   float facing = dot(n, toEye);
   float back = step(facing, 0.0);
   n *= 1.0 - 2.0 * back;
@@ -785,13 +1011,26 @@ void main() {
   float flash = pow(max(0.0, sin(uTime * (0.35 + 0.3 * fract(aTrait.x * 13.0)) + ph * 5.0)), 60.0);
   float glint = 1.0 + (0.2 * shimmer + 1.3 * flash) * uTwinkle;
 
+  // Les jeunes tissus naissent dans l'ombre, vert tendre. La couleur les gagne point par point, de la pointe vers la base.
+  // Serrés, les points s'additionnent : on baisse leur lumière d'autant.
   float alpha = aColor.a * light * uGain;
+  vec3 rgb = aColor.rgb;
+  if (uGrowing) {
+    float base = 1.0 - min(length(aPos - aPivot) * form.x / 3.4, 1.0);
+    float ripe = smoothstep(0.0, 0.07, life.x - 0.2 - 0.2 * base - 0.12 * aTrait.x);
+    rgb = mix(uYoung * (0.35 + 0.5 * max(rgb.r, max(rgb.g, rgb.b))), rgb, ripe);
+    alpha *= smoothstep(0.0, 0.2, life.x) * mix(0.5, 1.0, smoothstep(0.2, 0.95, life.x)) * mix(0.12, 1.0, room);
+    alpha *= 1.0 + 1.8 * life.y * (1.0 - life.y) * step(0.01, form.x) * form.y;      // la fleur s'illumine en s'ouvrant
+  }
+  float crest = (world.y - uSweep) / 0.17;
+  alpha *= 1.0 + 1.5 * exp(-crest * crest);
+  if (uMirror) alpha *= 1.05 * exp(-1.6 * max(deep, 0.0)) * step(0.0, deep);
 #ifdef POINTS
-  float size = uPixels * aTrait.y / -eye.z * (1.0 + 0.55 * flash * uTwinkle);
+  float size = uPixels * aTrait.y * life.x * (uMirror ? 1.7 : 1.0) / -eye.z * (1.0 + 0.55 * flash * uTwinkle);
   gl_PointSize = max(size, uMinSize);
   alpha *= glint * pow(min(1.0, size / uMinSize), 1.4);
 #endif
-  vColor = vec4(aColor.rgb * min(alpha, 1.0) + vec3(0.25 * max(alpha - 1.0, 0.0)), 1.0);   // plafond : la teinte ne vire pas au blanc
+  vColor = vec4(rgb * min(alpha, 1.0) + vec3(0.25 * max(alpha - 1.0, 0.0)), 1.0);   // plafond : la teinte ne vire pas au blanc
 }`;
 
 const FRAGMENT = `
@@ -808,11 +1047,135 @@ void main() {
 #endif
 }`;
 
+// L'eau : une nappe de points que rident l'impact de la goutte et l'ouverture des fleurs.
+const WATER_VERTEX = `
+precision highp float;
+layout(location = 0) in vec4 aSeat;    // x, z, phase, taille
+uniform mat4 uView, uProj;
+uniform float uTime, uPixels, uMinSize, uWater, uHit, uLit, uGain;
+uniform vec4 uDrop;                    // position de la goutte, éclat
+uniform vec4 uRings[RINGS];            // x, z, âge, force
+uniform vec3 uTint, uWarm;
+out vec4 vColor;
+void main() {
+  vec2 at = aSeat.xy;
+  float r = length(at - uDrop.xz), lift = 0.0, spark = 0.0;
+  for (int i = 0; i < RINGS; i++) {
+    float age = uRings[i].z;
+    if (age <= 0.0 || age > 7.0) continue;
+    float d = length(at - uRings[i].xy), x = d - age * 0.95;
+    float wave = exp(-x * x * (x > 0.0 ? 90.0 : 3.5)) * exp(-age * 0.5) * uRings[i].w;
+    float swell = cos(x * 26.0) * wave;
+    lift += swell * 0.05; spark += max(swell, 0.0) * 2.2;
+  }
+  float calm = sin(at.x * 7.0 + uTime * 0.9) * sin(at.y * 9.0 - uTime * 0.7 + at.x * 2.0);
+  vec4 eye = uView * vec4(at.x, uWater + lift + calm * 0.006, at.y, 1.0);
+  gl_Position = uProj * eye;
+  float edge = 1.0 - smoothstep(1.6, 5.2, length(at));
+  float near = uDrop.w * exp(-r * r * 2.2 / (0.12 + (uDrop.y - uWater) * (uDrop.y - uWater)) - (uDrop.y - uWater) * 1.4);
+  float glint = pow(max(0.0, sin(uTime * (0.5 + aSeat.z) + aSeat.z * 91.0)), 24.0);
+  float bed = (0.60 + 0.45 * calm + 1.1 * glint) * uLit;
+  float alpha = (bed + spark + near * 1.6) * edge * uGain;
+  float size = uPixels * aSeat.w / -eye.z * (1.0 + 0.6 * min(spark, 1.0));
+  gl_PointSize = max(size, uMinSize);
+  alpha *= pow(min(1.0, size / uMinSize), 1.4);
+  vColor = vec4(mix(uTint, uWarm, clamp(spark * 0.7 + near * 0.8 + glint * 0.3 * uLit, 0.0, 1.0)) * min(alpha, 1.4), 1.0);
+}`;
+
+// Les lumières libres : traîne de la goutte, gerbe à l'impact, bouffées de pollen, poussières en suspension.
+const SPARK_VERTEX = `
+precision highp float;
+layout(location = 0) in vec3 aFrom;
+layout(location = 1) in vec4 aSeed;
+layout(location = 2) in vec4 aInfo;    // genre, naissance, tige, portée
+layout(location = 3) in vec3 aWay;
+uniform mat4 uView, uProj;
+uniform float uTime, uPixels, uMinSize, uWater, uDawn, uFall, uHit, uBloom, uBeat, uLit, uGain;
+uniform vec3 uShift[STEMS * 2], uTone[4];
+uniform vec4 uDrop;
+uniform float uTop;
+out vec4 vColor;
+void main() {
+  vec3 p = aFrom;
+  float alpha = 0.0, size = 0.004;
+  vec3 tone = uTone[int(aSeed.w * 3.999)];
+  vec3 round = vec3(cos(aSeed.x * 6.2832), 0.0, sin(aSeed.x * 6.2832));
+
+  if (aInfo.x < 0.5) {                                        // goutte et sa traîne
+    float lag = aSeed.y * aSeed.y, fall = clamp((uDawn - lag * 0.5) / uFall, 0.0, 1.0);
+    p = vec3(uDrop.x, mix(uTop, uWater, fall * fall), uDrop.z) + round * aSeed.z * 0.028 * (0.15 + lag * 1.6);
+    size = mix(0.013, 0.003, sqrt(lag));
+    alpha = (1.0 - lag) * 1.1 * smoothstep(0.0, 0.25, uDawn) * (1.0 - smoothstep(0.0, 0.12, uDawn - lag * 0.5 - uFall));
+    tone = mix(vec3(1.0, 0.93, 0.86), tone, lag);
+  } else if (aInfo.x < 1.5) {                                 // gerbe
+    float t = uHit, up = mix(0.5, 1.9, aSeed.y) + 1.5 * pow(aSeed.z, 7.0), out_ = mix(0.62, 0.12, aSeed.y) * (0.35 + 1.3 * fract(aSeed.z * 17.0));
+    float h = up * t - 1.7 * t * t;
+    p = vec3(uDrop.x, uWater + h, uDrop.z) + round * out_ * t;
+    alpha = step(0.0, t) * step(0.0, h) * exp(-t * 0.6) * 1.5;
+    size = mix(0.0045, 0.0095, aSeed.w * aSeed.w);
+  } else if (aInfo.x < 2.5) {                                 // bouffée de pollen d'une fleur qui s'ouvre
+    float t = (uBloom - aInfo.y) * uBeat - aSeed.z * 1.4, life = 3.2 + 2.6 * aSeed.w;
+    if (t > 0.0 && t < life) {
+      p += mix(uShift[int(aInfo.z) * 2], uShift[int(aInfo.z) * 2 + 1], aInfo.w);
+      vec3 way = normalize(aWay + round * 0.9 + vec3(0.0, aSeed.y * 1.6 - 0.5, 0.0));
+      p += way * (1.0 - exp(-t * 1.5)) * mix(0.16, 0.62, aSeed.y);
+      p += vec3(sin(t * 1.3 + aSeed.x * 40.0) * 0.05, 0.085 * t, cos(t * 1.1 + aSeed.y * 40.0) * 0.05) * min(t, 1.0);
+      alpha = smoothstep(0.0, 0.25, t) * pow(1.0 - t / life, 1.2) * 1.9;
+      size = mix(0.0050, 0.0125, aSeed.w * aSeed.w);
+      tone = mix(uTone[0], tone, 0.45);
+    }
+  } else {                                                    // poussières
+    float t = uTime * mix(0.012, 0.045, aSeed.y), y = fract(aSeed.z + t);
+    p += vec3(sin(uTime * 0.21 + aSeed.x * 50.0) * 0.14, y * 3.4, cos(uTime * 0.17 + aSeed.w * 50.0) * 0.14);
+    alpha = smoothstep(0.0, 0.12, y) * smoothstep(1.0, 0.7, y) * (0.5 + 0.9 * pow(0.5 + 0.5 * sin(uTime * (0.5 + aSeed.y) + aSeed.x * 60.0), 3.0)) * uLit;
+    size = mix(0.0040, 0.0120, pow(aSeed.w, 5.0));
+  }
+  vec4 eye = uView * vec4(p, 1.0);
+  gl_Position = uProj * eye;
+  if (alpha <= 0.001) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  size = uPixels * size / -eye.z;
+  gl_PointSize = max(size, uMinSize);
+  alpha *= pow(min(1.0, size / uMinSize), 1.4) * uGain;
+  vColor = vec4(tone * alpha, 1.0);
+}`;
+
+// Halo : l'image est réduite, floutée, puis rajoutée par-dessus elle-même.
+const SCREEN_VERTEX = `
+out vec2 vAt;
+void main() {
+  vAt = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);
+  gl_Position = vec4(vAt * 2.0 - 1.0, 0.0, 1.0);
+}`;
+const SHRINK_FRAGMENT = `
+precision highp float;
+uniform sampler2D uImage; uniform vec2 uStep;
+in vec2 vAt; out vec4 color;
+void main() {
+  vec3 c = (texture(uImage, vAt + uStep * vec2(-1, -1)).rgb + texture(uImage, vAt + uStep * vec2(1, -1)).rgb
+          + texture(uImage, vAt + uStep * vec2(-1, 1)).rgb + texture(uImage, vAt + uStep * vec2(1, 1)).rgb) * 0.25;
+  color = vec4(c * smoothstep(0.04, 0.45, max(c.r, max(c.g, c.b))), 1.0);
+}`;
+const BLUR_FRAGMENT = `
+precision highp float;
+uniform sampler2D uImage; uniform vec2 uStep;
+in vec2 vAt; out vec4 color;
+void main() {
+  vec3 c = texture(uImage, vAt).rgb * 0.227;
+  c += (texture(uImage, vAt + uStep * 1.385).rgb + texture(uImage, vAt - uStep * 1.385).rgb) * 0.316;
+  c += (texture(uImage, vAt + uStep * 3.231).rgb + texture(uImage, vAt - uStep * 3.231).rgb) * 0.0703;
+  color = vec4(c, 1.0);
+}`;
+const GLOW_FRAGMENT = `
+precision mediump float;
+uniform sampler2D uImage; uniform float uGain;
+in vec2 vAt; out vec4 color;
+void main() { color = vec4(texture(uImage, vAt).rgb * uGain, 1.0); }`;
+
 /* ═══════════════════════════════════════════════════════════════════════════
    RENDU
    ═══════════════════════════════════════════════════════════════════════════ */
-(function main() {
-  const canvas = document.getElementById('scene');
+if (typeof document !== 'undefined') (function main() {
+  const canvas = document.getElementById('scene'), source = document.currentScript.textContent;
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: CONFIG.antialias, powerPreference: 'high-performance' });
   if (!gl) {
     canvas.hidden = true; canvas.style.display = 'none';
@@ -820,23 +1183,29 @@ void main() {
     return;
   }
 
-  const plant = growPlant();
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
-  const UNIFORMS = ['uView', 'uProj', 'uTime', 'uBreath', 'uWave', 'uSway', 'uTwinkle', 'uPixels', 'uMinSize', 'uDistance', 'uGain', 'uBias'];
-  let points, lines, starVao, veilVao, linkBuffer, strokeBuffer;
+  const LILIES = floor(CONFIG.lilies) >= 1, STEMS = LILIES ? 3 : 1, ORGANS = 64, RINGS = 16;
+  const BLOOM_END = 11, FALL = max(0.01, CONFIG.bloom.drop), WATER = -0.975, TOP = 1.7, DROP = [0.03, 0.02];
+  const { water: WET, pollen: POLLEN, glow: GLOW } = CONFIG.scene;
+  let plant = null, plantPoints, plantLines, waterProgram, sparkProgram, shrink, blur, halo;
+  let starVao, veilVao, mirrorVao, waterVao, sparkVao, emptyVao, linkBuffer, strokeBuffer, waterCount = 0, sparkCount = 0;
 
-  function program(define) {
-    const p = gl.createProgram();
-    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+  /* ── Outils WebGL ── */
+  function program(vertex, fragment, define = '') {
+    const p = gl.createProgram(), head = `#version 300 es\n#define ORGANS ${ORGANS}\n#define STEMS ${STEMS}\n#define RINGS ${RINGS}\n${define}\n`;
+    for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
       const s = gl.createShader(type);
-      gl.shaderSource(s, '#version 300 es\n' + define + source);
+      gl.shaderSource(s, head + text);
       gl.compileShader(s);
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s));
       gl.attachShader(p, s);
     }
     gl.linkProgram(p);
     const u = {};
-    for (const name of UNIFORMS) u[name] = gl.getUniformLocation(p, name);
+    for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) {
+      const name = gl.getActiveUniform(p, i).name.replace('[0]', '');
+      u[name] = gl.getUniformLocation(p, name);
+    }
     return { p, u };
   }
   function buffer(target, data) {
@@ -844,58 +1213,192 @@ void main() {
     gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW);
     return b;
   }
-  function vao(cloud) {
+  function vao(data, stride, layout) {
     const v = gl.createVertexArray();
     gl.bindVertexArray(v);
-    buffer(gl.ARRAY_BUFFER, cloud.bytes());
-    [[3, gl.FLOAT, false, 0], [3, gl.FLOAT, false, 12], [4, gl.FLOAT, false, 24],
-     [4, gl.UNSIGNED_BYTE, true, 40], [3, gl.BYTE, true, 44], [3, gl.BYTE, true, 48]]
-      .forEach(([n, type, norm, offset], i) => {
-        gl.enableVertexAttribArray(i);
-        gl.vertexAttribPointer(i, n, type, norm, STRIDE, offset);
-      });
+    if (data instanceof WebGLBuffer) gl.bindBuffer(gl.ARRAY_BUFFER, data); else v.data = buffer(gl.ARRAY_BUFFER, data);
+    let offset = 0;
+    layout.forEach(([n, type, norm], i) => {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, n, type, norm, stride, offset);
+      offset += n * (type === gl.FLOAT ? 4 : 1);
+    });
     return v;
   }
-  function upload() {
-    points = program('#define POINTS\n'); lines = program('');
-    veilVao = vao(plant.veil); buffer(gl.ELEMENT_ARRAY_BUFFER, plant.tris);
-    starVao = vao(plant.stars);
+  const F = n => [n, gl.FLOAT, false], ORGANIC = [F(3), F(3), F(4), [4, gl.UNSIGNED_BYTE, true], [4, gl.BYTE, true], [4, gl.BYTE, true]];
+
+  /* ── Eau et lumières libres ── */
+  const loose = makeRandom(CONFIG.seed + 7);
+  const seats = new Float32Array(WET ? 32000 * 4 : 0);
+  for (let i = 0; i < seats.length; i += 4) {
+    const r = 5.2 * loose() ** 0.85, a = loose() * TAU;
+    seats.set([r * cos(a), r * sin(a), loose(), 0.0034 + 0.0050 * loose() ** 3], i);
+  }
+  const motes = [];
+  const mote = (from, info, way = [0, 1, 0]) => motes.push(...from, loose(), loose(), loose(), loose(), ...info, ...way);
+  for (let i = 0; i < 420; i++) mote([0, 0, 0], [0, 0, 0, 0]);
+  for (let i = 0; i < 1700; i++) mote([0, 0, 0], [1, 0, 0, 0]);
+  for (let i = 0; i < 1100 * POLLEN; i++) mote([(loose() - 0.5) * 5.6, WATER, -1.9 + 3.3 * loose()], [3, 0, 0, 0]);
+
+  function uploadLoose(extra = []) {
+    const all = new Float32Array(motes.length + extra.length);
+    all.set(motes); all.set(extra, motes.length);
+    sparkVao = vao(all, 56, [F(3), F(4), F(4), F(3)]); sparkCount = all.length / 14;
+  }
+
+  /* ── Mise en mémoire graphique ── */
+  function setup() {
+    plantPoints = program(VERTEX, FRAGMENT, '#define POINTS'); plantLines = program(VERTEX, FRAGMENT);
+    waterProgram = program(WATER_VERTEX, FRAGMENT, '#define POINTS'); sparkProgram = program(SPARK_VERTEX, FRAGMENT, '#define POINTS');
+    shrink = program(SCREEN_VERTEX, SHRINK_FRAGMENT); blur = program(SCREEN_VERTEX, BLUR_FRAGMENT); halo = program(SCREEN_VERTEX, GLOW_FRAGMENT);
+    emptyVao = gl.createVertexArray();
+    waterVao = vao(seats, 16, [F(4)]); waterCount = seats.length / 4;
+    uploadLoose();
+    gl.clearColor(...COLOR.background, 1);
+    if (plant) uploadPlant();
+  }
+  function uploadPlant() {
+    veilVao = vao(plant.veil, STRIDE, ORGANIC); buffer(gl.ELEMENT_ARRAY_BUFFER, plant.tris);
+    starVao = vao(plant.stars, STRIDE, ORGANIC);
     linkBuffer = buffer(gl.ELEMENT_ARRAY_BUFFER, plant.links);
     strokeBuffer = buffer(gl.ELEMENT_ARRAY_BUFFER, plant.strokes);
-    const [r, g, b] = COLOR.background;
-    gl.clearColor(r, g, b, 1);
-    gl.enable(gl.DEPTH_TEST);
-    gl.blendFunc(gl.ONE, gl.ONE);
-  }
-  upload();
+    mirrorVao = vao(starVao.data, STRIDE * 4, ORGANIC);        // le reflet se contente d'un point sur quatre
 
-  /* ── Caméra ── */
-  const FOV = 0.5, FOCUS = [0.04, 0.10, 0.1], HALF = [1.06, 1.22];
+    // Chaque fleur lâche son pollen au moment où elle s'ouvre.
+    const puffs = [], keep = motes.length;
+    for (const { id, at, front } of plant.blossoms) {
+      const o = plant.organs[id];
+      for (let i = 0; i < 300 * POLLEN; i++) mote(at, [2, o.opens + 1.1, o.stem, o.reach], front);
+    }
+    puffs.push(...motes.slice(keep)); motes.length = keep;
+    uploadLoose(puffs);
+    for (const program of [plantPoints, plantLines]) {
+      gl.useProgram(program.p);
+      gl.uniform3fv(program.u.uStem, plant.stems.flat(2)); gl.uniform3fv(program.u.uYoung, COLOR.stem);
+      gl.uniform4fv(program.u.uForm, plant.organs.flatMap(o => o.form));
+    }
+  }
+
+  /* ── Halo ── */
+  const veilOfLight = { w: 0, h: 0, full: null, small: [], targets: [] };
+  function resizeGlow() {
+    const g = veilOfLight, w = canvas.width, h = canvas.height;
+    if (g.w === w && g.h === h) return;
+    for (const t of [g.full, ...g.small]) if (t) gl.deleteTexture(t);
+    for (const f of g.targets) gl.deleteFramebuffer(f);
+    const texture = (format, tw, th) => {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, format, tw, th);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+      return t;
+    };
+    // La première image est l'écran à demi-taille ; avec lissage, WebGL n'autorise qu'une copie à taille réelle.
+    const sampled = gl.getParameter(gl.SAMPLES) > 0;
+    Object.assign(g, { w, h, sw: max(1, w >> 2), sh: max(1, h >> 2), copy: sampled, fw: sampled ? w : max(1, w >> 1), fh: sampled ? h : max(1, h >> 1) });
+    g.full = texture(sampled ? gl.RGB8 : gl.RGBA8, g.fw, g.fh);
+    g.small = [0, 1, 2].map(() => texture(gl.RGBA8, g.sw, g.sh));
+    g.targets = [...g.small, ...(sampled ? [] : [g.full])].map(t => {
+      const f = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      return f;
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+  function glowPass(gain) {
+    resizeGlow();
+    const g = veilOfLight;
+    const pass = ({ p, u }, from, to, x, y) => {
+      gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, to); gl.bindTexture(gl.TEXTURE_2D, from);
+      if (u.uStep) gl.uniform2f(u.uStep, x, y);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.bindVertexArray(emptyVao);
+    if (g.copy) { gl.bindTexture(gl.TEXTURE_2D, g.full); gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, g.w, g.h); }
+    else {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, g.targets[3]);
+      gl.blitFramebuffer(0, 0, g.w, g.h, 0, 0, g.fw, g.fh, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+    }
+    gl.viewport(0, 0, g.sw, g.sh);
+    const [a, b, c] = g.small, [ta, tb, tc] = g.targets, x = 1 / g.sw, y = 1 / g.sh, k = g.sh / 260;
+    const add = (from, to, amount) => {
+      gl.enable(gl.BLEND); gl.useProgram(halo.p); gl.uniform1f(halo.u.uGain, amount); pass(halo, from, to, 0, 0); gl.disable(gl.BLEND);
+    };
+    pass(shrink, g.full, ta, 0.5 / g.fw, 0.5 / g.fh);
+    pass(blur, a, tb, x * k, 0); pass(blur, b, ta, 0, y * k);                    // halo serré, dans a
+    pass(blur, a, tb, x * k * 4, 0); pass(blur, b, tc, 0, y * k * 4);            // halo large, dans c
+    add(a, tc, 0.7);
+    gl.viewport(0, 0, g.w, g.h);
+    add(c, null, gain * 0.75);
+    gl.enable(gl.BLEND);
+  }
+  setup();
+
+  /* ── Caméra et mise en page ──
+     Écran large : les lys encadrent l'orchidée. Écran étroit : ils se rapprochent et la dépassent. */
+  const FOV = 0.5, frame = { half: [1, 1], focus: 0 }, shift = new Float32Array(STEMS * 6);
   const proj = new Float32Array(16), view = new Float32Array(16);
-  let distance = 5, ratio = 1, quality = 1, dirty = true;
+  let distance = 5, closeUp = 3, ratio = 1, quality = 1, frugal = false, dirty = true;
 
   function resize() {
     ratio = max(0.75, min(devicePixelRatio || 1, CONFIG.maxPixelRatio) * quality);
     const w = max(1, Math.round(innerWidth * ratio)), h = max(1, Math.round(innerHeight * ratio));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    const f = 1 / Math.tan(FOV / 2), aspect = w / h, near = 1, far = 30;
+    const f = 1 / Math.tan(FOV / 2), aspect = w / h, near = 1, far = 30, slim = LILIES ? smooth(1.5, 0.6, aspect) : 0;
     proj.fill(0);
     proj[0] = f / aspect; proj[5] = f; proj[10] = (far + near) / (near - far); proj[11] = -1; proj[14] = 2 * far * near / (near - far);
-    distance = max(HALF[1] * f, HALF[0] * f / aspect) + 0.35;
+    frame.half = LILIES ? [lerp(2.0, 1.10, slim), lerp(1.36, 1.86, slim)] : [1.06, 1.30];
+    frame.focus = LILIES ? lerp(0.0, 0.50, slim) : 0.02;
+    if (LILIES) shift.set([0.60, 0, -0.1, 1.00, 0.86, -0.1, -0.74, 0, -0.1, -1.10, 0.72, -0.1].map(v => v * slim), 6);
+    distance = max(frame.half[1] * f, frame.half[0] * f / aspect) + 0.35;
+    closeUp = max(frame.half[1] * f * 0.46, frame.half[0] * f / aspect * 0.5) + 0.35;
     dirty = true;
   }
   addEventListener('resize', resize);
   resize();
 
-  function lookAtPlant(yaw, pitch) {
-    const a = cos(yaw), b = sin(yaw), c = cos(pitch), d = sin(pitch), [x, y, z] = FOCUS;
+  function lookAtPlant(yaw, pitch, range, y) {
+    const a = cos(yaw), b = sin(yaw), c = cos(pitch), d = sin(pitch), x = 0.04, z = 0.1;
     view.set([a, d * b, -c * b, 0, 0, c, d, 0, b, -d * a, c * a, 0, 0, 0, 0, 1]);
     for (let k = 0; k < 3; k++) view[12 + k] = -(view[k] * x + view[4 + k] * y + view[8 + k] * z);
-    view[14] -= distance;
+    view[14] -= range;
+  }
+
+  /* ── Éclosion ──
+     La goutte touche l'eau, les feuilles se déplient, les tiges montent avec leurs boutons,
+     puis orchidées et lys s'ouvrent un à un, de bas en haut, comme sur les vraies plantes. */
+  const riseAt = [s => smooth(0.2, 6.4, s), s => smooth(0.7, 6.9, s), s => smooth(1.2, 7.4, s)];
+  const life = new Float32Array(ORGANS * 3), rise = new Float32Array(STEMS), rings = new Float32Array(RINGS * 4);
+  function schedule() {
+    for (const kind of ['flower', 'bud', 'leaf', 'lily', 'lilyBud']) {
+      const row = plant.organs.filter(o => o.kind === kind).sort((a, b) => a.reach - b.reach);
+      row.forEach((o, i) => { o.rank = row.length > 1 ? i / (row.length - 1) : 0; });
+    }
+    for (const o of plant.organs) o.opens = o.kind === 'flower' ? 4.0 + o.rank * 3.4 : o.kind === 'lily' ? 4.7 + o.rank * 3.3 : 99;
+  }
+  function bloomAt(s) {                                       // s : de 0 à BLOOM_END
+    for (let k = 0; k < STEMS; k++) rise[k] = riseAt[k](s);
+    plant.organs.forEach(({ kind, stem, reach, rank, opens }, i) => {
+      let grow, open = 1;
+      if (kind === 'stem' || kind === 'lilyStem') grow = sqrt(rise[stem]);
+      else if (kind === 'leaf') {
+        const t = rank * 0.7;
+        grow = smooth(t - 0.1, t + 2.8, s); open = clamp((s - t) / 3.6, 0, 1);
+      } else if (kind === 'blade') {
+        const t = 0.9 + stem * 0.4 + reach * 4.2;
+        grow = smooth(t, t + 3.2, s); open = clamp((s - t - 0.4) / 3, 0, 1);
+      } else if (kind === 'flower') {
+        open = clamp((s - opens) / 3.6, 0, 1);
+        grow = 0.64 * smooth(1.2 + rank * 1.8, opens + 0.4, s) + 0.36 * smooth(opens, opens + 3, s);
+      } else if (kind === 'lily') {
+        open = clamp((s - opens) / 3, 0, 1);
+        grow = 0.62 * smooth(1.9 + rank * 1.6, opens + 0.4, s) + 0.38 * smooth(opens, opens + 2.6, s);
+      } else grow = smooth(3.6 + rank, 8.4 + rank, s);
+      life.set([grow, open, stem], i * 3);
+    });
   }
 
   /* ── Contrôles ── */
-  const aim = { yaw: 0, pitch: 0.1 }, hover = { yaw: 0, pitch: 0 }, eye = { yaw: 0, pitch: 0.1 };
+  const aim = { yaw: 0, pitch: 0.13 }, hover = { yaw: 0, pitch: 0 }, eye = { yaw: 0, pitch: 0.13 };
   let drag = null, paused = false;
 
   canvas.addEventListener('pointerdown', e => {
@@ -907,7 +1410,7 @@ void main() {
   canvas.addEventListener('pointermove', e => {
     if (drag && e.pointerId === drag.id) {
       aim.yaw += (e.clientX - drag.x) * 0.0045;
-      aim.pitch = clamp(aim.pitch + (e.clientY - drag.y) * 0.003, -0.35, 0.75);
+      aim.pitch = clamp(aim.pitch + (e.clientY - drag.y) * 0.003, -0.04, 0.75);       // jamais sous l'eau
       drag.x = e.clientX; drag.y = e.clientY;
     } else if (!drag && e.pointerType === 'mouse') {
       hover.yaw = (e.clientX / innerWidth - 0.5) * 0.5;
@@ -926,9 +1429,21 @@ void main() {
 
   let lost = false;
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; });
-  canvas.addEventListener('webglcontextrestored', () => { lost = false; upload(); dirty = true; });
+  canvas.addEventListener('webglcontextrestored', () => {
+    lost = false; Object.assign(veilOfLight, { w: 0, full: null, small: [], targets: [] });
+    setup(); dirty = true;
+  });
 
-  /* ── Résolution adaptative : si l'affichage peine, on réduit les pixels, pas la plante ── */
+  /* ── Croissance dans un fil à part, ou ici si le navigateur le refuse ── */
+  function receive(grown) { plant = grown; schedule(); if (!lost) uploadPlant(); dirty = true; }
+  function growHere() { setTimeout(() => receive(growPlant()), 0); }
+  try {
+    const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' })), worker = new Worker(url);
+    worker.onmessage = e => { worker.terminate(); URL.revokeObjectURL(url); receive(e.data); };
+    worker.onerror = e => { e.preventDefault(); worker.terminate(); growHere(); };
+  } catch { growHere(); }
+
+  /* ── Adaptation : si l'affichage peine, on réduit les pixels, puis le reflet et le halo, jamais les plantes ── */
   const pace = { sum: 0, n: 0, before: 0, done: false };
   function watchPace(ms) {
     if (pace.done || ms > 120) return;
@@ -936,67 +1451,122 @@ void main() {
     if (++pace.n < 50) return;
     const mean = pace.sum / pace.n;
     pace.sum = pace.n = 0;
-    if (pace.before && mean > pace.before * 0.92) {          // réduire n'a rien changé : on revient
-      quality = 1; pace.done = true; resize(); return;
+    if (pace.before && mean > pace.before * 0.92) {          // réduire n'a rien changé : on revient, et on allège la scène
+      quality = 1; frugal = true; pace.done = true; resize(); return;
     }
-    if (mean > 21 && ratio > 0.75) { pace.before = mean; quality *= 0.8; resize(); }
-    else pace.before = 0;
+    if (mean > 21) {
+      if (ratio > 0.75) { pace.before = mean; quality *= 0.8; resize(); }
+      else { frugal = true; pace.done = true; }
+    } else pace.before = 0;
   }
 
   /* ── Image ── */
-  function draw(time) {
-    const m = CONFIG.motion, soft = calm.matches ? 0.35 : 1;
+  function draw({ time, range, dawn, hit, bloom, light }) {
+    const m = CONFIG.motion, soft = calm.matches ? 0.35 : 1, growing = bloom < BLOOM_END;
+    const fall = clamp(dawn / FALL, 0, 1), dropY = lerp(TOP, WATER, fall * fall), lit = light * lerp(0.3, 1, smooth(0, 6, bloom));
+    const beat = CONFIG.bloom.duration / BLOOM_END, pixels = canvas.height * 0.5 * proj[5] * CONFIG.pointSize;
+    const sweep = bloom > 10 && bloom < 13 ? lerp(-1.4, 3, (bloom - 10) / 3) : -9;
     gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.enable(gl.DEPTH_TEST); gl.blendFunc(gl.ONE, gl.ONE);
     gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    const use = ({ p, u }, gain, bias) => {
+    const use = ({ p, u }, gain, extra) => {
       gl.useProgram(p);
       gl.uniformMatrix4fv(u.uView, false, view); gl.uniformMatrix4fv(u.uProj, false, proj);
-      gl.uniform1f(u.uTime, time);
+      gl.uniform1f(u.uTime, time); gl.uniform1f(u.uPixels, pixels); gl.uniform1f(u.uMinSize, 1.5 * max(1, ratio * 0.8));
+      gl.uniform1f(u.uGain, gain * CONFIG.brightness); gl.uniform1f(u.uWater, WATER);
+      if (u.uShift) gl.uniform3fv(u.uShift, shift);
+      if (u.uDrop) gl.uniform4f(u.uDrop, DROP[0], dropY, DROP[1], dawn < FALL ? smooth(0, 0.4, dawn) : 0);
+      extra(u);
+    };
+    const organic = (which, gain, bias, mirror) => use(which, gain * light, u => {
       gl.uniform1f(u.uBreath, m.breath * soft); gl.uniform1f(u.uWave, m.wave * soft);
       gl.uniform1f(u.uSway, m.sway * soft); gl.uniform1f(u.uTwinkle, m.twinkle * soft);
-      gl.uniform1f(u.uPixels, canvas.height * 0.5 * proj[5] * CONFIG.pointSize);
-      gl.uniform1f(u.uMinSize, 1.5 * max(1, ratio * 0.8));
-      gl.uniform1f(u.uDistance, distance);
-      gl.uniform1f(u.uGain, gain * CONFIG.brightness); gl.uniform1f(u.uBias, bias);
-    };
+      gl.uniform1f(u.uDistance, range); gl.uniform1f(u.uBias, bias); gl.uniform1f(u.uSweep, sweep);
+      gl.uniform1i(u.uMirror, mirror); gl.uniform1i(u.uGrowing, growing);
+      gl.uniform3fv(u.uLife, life); gl.uniform1fv(u.uRise, rise);
+    });
 
-    // 1. Profondeur seule : les pétales masquent ce qu'ils recouvrent.
-    use(lines, 0, 0.012);
-    gl.colorMask(false, false, false, false); gl.disable(gl.BLEND);
-    gl.bindVertexArray(veilVao);
-    gl.drawElements(gl.TRIANGLES, plant.tris.length, gl.UNSIGNED_INT, 0);
-
-    // 2. Lignes, puis points, en lumière additive.
-    gl.colorMask(true, true, true, true); gl.enable(gl.BLEND); gl.depthMask(false);
-    gl.bindVertexArray(starVao);
-    for (const [buf, count, opacity] of [[linkBuffer, plant.links.length, CONFIG.links.opacity], [strokeBuffer, plant.strokes.length, CONFIG.links.contour]]) {
-      use(lines, opacity, 0);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buf);
-      gl.drawElements(gl.LINES, count, gl.UNSIGNED_INT, 0);
+    if (plant) {
+      bloomAt(min(bloom, BLOOM_END));
+      // 1. Profondeur seule : les pétales masquent ce qu'ils recouvrent.
+      organic(plantLines, 0, 0.012, false);
+      gl.colorMask(false, false, false, false); gl.disable(gl.BLEND);
+      gl.bindVertexArray(veilVao);
+      gl.drawElements(gl.TRIANGLES, plant.tris.length, gl.UNSIGNED_INT, 0);
+      gl.colorMask(true, true, true, true);
     }
-    use(points, 1, 0);
-    gl.drawArrays(gl.POINTS, 0, plant.stars.n);
+    gl.enable(gl.BLEND); gl.depthMask(false);
+
+    // 2. L'eau et le reflet.
+    if (WET) {
+      rings.fill(0);
+      rings.set([...DROP, hit, 1.15]);
+      if (plant) plant.blossoms.forEach(({ id, at }, i) => {
+        const { stem, reach, opens } = plant.organs[id], dx = lerp(shift[stem * 6], shift[stem * 6 + 3], reach);
+        rings.set([at[0] + dx, at[2], (bloom - opens - 1) * beat, 0.42], (i + 1) * 4);
+      });
+      use(waterProgram, WET, u => {
+        gl.uniform1f(u.uLit, lit); gl.uniform4fv(u.uRings, rings);
+        gl.uniform3fv(u.uTint, COLOR.water); gl.uniform3fv(u.uWarm, COLOR.pale);
+      });
+      gl.bindVertexArray(waterVao); gl.drawArrays(gl.POINTS, 0, waterCount);
+      if (plant && !frugal) {
+        organic(plantPoints, WET, 0, true);
+        gl.bindVertexArray(mirrorVao); gl.drawArrays(gl.POINTS, 0, floor(plant.stars.length / STRIDE / 4));
+      }
+    }
+
+    // 3. Lignes, puis points, en lumière additive.
+    if (plant) {
+      gl.bindVertexArray(starVao);
+      for (const [buf, count, opacity] of [[linkBuffer, plant.links.length, CONFIG.links.opacity], [strokeBuffer, plant.strokes.length, CONFIG.links.contour]]) {
+        organic(plantLines, opacity, 0, false);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buf);
+        gl.drawElements(gl.LINES, count, gl.UNSIGNED_INT, 0);
+      }
+      organic(plantPoints, 1, 0, false);
+      gl.drawArrays(gl.POINTS, 0, plant.stars.length / STRIDE);
+    }
+
+    // 4. Goutte, gerbe, pollen, puis halo.
+    use(sparkProgram, 1, u => {
+      gl.uniform1f(u.uDawn, dawn); gl.uniform1f(u.uFall, FALL); gl.uniform1f(u.uHit, hit); gl.uniform1f(u.uTop, TOP);
+      gl.uniform1f(u.uBloom, bloom); gl.uniform1f(u.uBeat, beat); gl.uniform1f(u.uLit, lit);
+      gl.uniform3fv(u.uTone, [...COLOR.pollen, ...COLOR.pale, ...COLOR.lily, ...COLOR.pink]);
+    });
+    gl.bindVertexArray(sparkVao); gl.drawArrays(gl.POINTS, 0, sparkCount);
+    if (GLOW && !frugal) glowPass(GLOW * (0.30 + 0.9 * exp(-abs(hit) * 1.5)));
   }
 
-  let last = performance.now(), time = 0;
+  let last = performance.now(), time = 0, dawn = 0, age = 0;   // dawn : secondes depuis l'ouverture de la page ; age : depuis l'impact
   function tick(now) {
     requestAnimationFrame(tick);
     const ms = now - last, dt = min(ms, 60) / 1000;
     last = now;
     if (lost) return;
-    if (!paused) time += dt * CONFIG.motion.speed;
+    // Mouvement réduit ou éclosion coupée : la scène est déjà épanouie et apparaît dans un simple fondu.
+    const { duration, camera } = CONFIG.bloom, settled = calm.matches || !(duration > 0);
+    if (!paused) {
+      time += dt * CONFIG.motion.speed; dawn += dt;
+      if (plant && (settled || dawn >= FALL)) age += dt;
+    }
+    const bloom = settled ? 1e3 : age / duration * BLOOM_END, light = settled ? smooth(0, 1.6, age) : 1;
+    const near = settled ? 0 : (1 - smooth(0, 5.6, bloom)) * camera;      // au plus près de la goutte et de la pousse, puis recul
+    const turn = settled ? 0 : (1 - smooth(0, 10, bloom)) * camera;
 
     const drift = calm.matches ? 0 : 0.11 * sin(time * 0.21) * CONFIG.motion.drift;
-    const yaw = aim.yaw + hover.yaw + drift, pitch = clamp(aim.pitch + hover.pitch, -0.4, 0.85);
+    const yaw = aim.yaw + hover.yaw + drift, pitch = clamp(aim.pitch + hover.pitch, -0.06, 0.85);
     const ease = 1 - exp(-dt * 3.2);
     const moved = abs(yaw - eye.yaw) + abs(pitch - eye.pitch);
     eye.yaw += (yaw - eye.yaw) * ease; eye.pitch += (pitch - eye.pitch) * ease;
 
     if (paused && moved < 0.0004 && !dirty) return;           // rien ne bouge : on laisse le GPU tranquille
     dirty = false;
-    lookAtPlant(eye.yaw, eye.pitch);
-    draw(time);
+    const range = lerp(distance, closeUp, near), fall = min(dawn / FALL, 1);
+    const focus = lerp(lerp(TOP, WATER, fall * fall) - 0.1, -0.50, smooth(0.35, 1, fall));
+    lookAtPlant(eye.yaw - 0.8 * turn, eye.pitch, range, lerp(frame.focus, focus, near));
+    draw({ time, range, dawn: settled ? 1e3 : dawn, hit: settled ? -1 : dawn - FALL, bloom, light });
     watchPace(ms);
   }
   requestAnimationFrame(tick);
